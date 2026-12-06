@@ -91,6 +91,8 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 .timer{font-family:var(--f-mono);font-size:1.6rem;font-variant-numeric:tabular-nums}
 .score{font-family:var(--f-display);font-size:2.4rem;font-weight:800}
 .note{font-size:.88rem;color:var(--muted);margin:0}
+.sync-toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:50;max-width:min(92vw,520px);background:var(--card);color:var(--ink);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:10px;padding:12px 16px;box-shadow:0 6px 24px rgba(0,0,0,.18);font-weight:600}
+.sync-hint{margin:0 0 12px;padding:10px 14px;border:1px dashed var(--line);border-radius:10px}
 .warn{background:var(--bad-soft);color:var(--bad);border:1px solid var(--bad);border-radius:10px;padding:10px 12px;font-weight:600;margin:0}
 .srcs{display:grid;gap:10px}
 .srcs li{margin-bottom:4px}
@@ -265,7 +267,7 @@ function sigPayload(){const a=Object.keys(state.ans).sort().map(k=>{const r=stat
   const ex=state.exam?[state.exam.items,state.exam.start,state.exam.end,!!state.exam.repeat]:0;
   return JSON.stringify({a,h:state.hist,e:ex,p:state.pin,x:state.tamper||0});}
 async function sigOf(){return hexOf(await crypto.subtle.sign("HMAC",K.sig,te.encode(sigPayload())));}
-async function commit(){save();state.sig=await sigOf();save();}
+async function commit(){save();state.sig=await sigOf();save();try{syncQueue();}catch(e){}}
 async function verifyState(){const empty=!Object.keys(state.ans).length&&!state.hist.length&&!state.exam&&state.pin===PARENT_DEFAULT;
   if(!state.sig&&empty){await commit();return;}
   if(state.sig!==await sigOf()){state.tamper=Date.now();await commit();}}
@@ -378,6 +380,122 @@ function figSVG(kind){
   return "";
 }
 
+
+/* ---------- Shared Google Sheet (answers from every device) ----------
+   Every recorded answer, every parent "count as correct" and every finished exam becomes one row in the
+   parent's Google Sheet. Rows wait in a local queue until the sheet confirms them, so nothing is lost offline.
+   Each row has a fixed uid (device + kind + problem + time), so sending twice never creates a duplicate.
+   Correct answers are never sent. Reading the sheet back needs a key derived from the parent code;
+   the page holds neither the key nor its hash. claude.ai pages cannot reach other sites, so there the
+   parent gets a one-click transfer link to the github.io copy, which sends the rows instead. */
+const SYNC_URL="https://script.google.com/macros/s/AKfycby6u6VT0DyLW-4vUqgUHxG3iXNYNHENUpYEhl0R_GuIzfNM_EiypN7EmPFBhCOoTmJ8OQ/exec";
+const PUBLIC_URL="https://news-chinatech.github.io/seamo/";
+const SYNC_KEY=KEY+"-sync";
+const SITE=location.protocol==="file:"?"файл":/github\.io$/.test(location.hostname)?"github.io":/claude|anthropic/.test(location.hostname)?"claude.ai":(location.hostname||"?");
+const CAN_SEND=SITE!=="claude.ai"&&/^https:\/\/script\.google\.com\//.test(SYNC_URL);
+let sync=(function(){try{const s=JSON.parse(localStorage.getItem(SYNC_KEY));if(s&&s.dev&&s.sent&&Array.isArray(s.q))return s;}catch(e){}
+  return {dev:"",sent:{},q:[],last:0,err:"",imported:0};})();
+if(!sync.dev){sync.dev=Math.random().toString(36).slice(2,8);syncSave();}
+let syncBusy=false,parentCode="";
+function syncSave(){try{localStorage.setItem(SYNC_KEY,JSON.stringify(sync));}catch(e){}}
+function devName(){const u=navigator.userAgent;
+  const os=/iPad/.test(u)||(/Macintosh/.test(u)&&navigator.maxTouchPoints>1)?"iPad":/iPhone/.test(u)?"iPhone":/Android/.test(u)?"Android":/CrOS/.test(u)?"Chromebook":/Mac/.test(u)?"Mac":/Windows/.test(u)?"Windows":/Linux/.test(u)?"Linux":"устройство";
+  const br=/Edg\//.test(u)?"Edge":/CriOS|Chrome\//.test(u)?"Chrome":/FxiOS|Firefox\//.test(u)?"Firefox":/Safari\//.test(u)?"Safari":"";
+  return os+(br?" "+br:"")+" #"+sync.dev;}
+/* All rows this device's saved progress stands for. The uid makes each row unique across devices. */
+function rowsFromState(){const out=[];const dev=devName();
+  for(const id of Object.keys(state.ans)){const r=state.ans[id],p=BYID[id];if(!p)continue;
+    const base={dev,site:SITE,id,topic:p.topic,d:p.d,src:p.src,via:r.via==="exam"?"экзамен":"тренировка"};
+    const ok=!r.v?null:(r.manual?0:(r.ok?1:0));
+    const pts=r.via==="exam"&&r.m?(!r.v?0:(r.ok&&!r.manual?r.m:-1)):"";
+    out.push(Object.assign({u:sync.dev+"|a|"+id+"|"+r.t,t:r.t,k:"ответ",v:r.v||"",ok,pts},base));
+    if(r.manual)out.push(Object.assign({u:sync.dev+"|m|"+id+"|"+r.manual,t:r.manual,k:"засчитано родителем",v:r.v||"",ok:2,pts:""},base));}
+  for(const h of state.hist)out.push({u:sync.dev+"|e|"+h.t,t:h.t,dev,site:SITE,k:"пробный экзамен",id:"",topic:"",d:"",src:"",
+    v:"верно "+h.right+", неверно "+h.wrong+", пусто "+h.blank+", "+h.used+" мин",ok:null,pts:h.score,via:h.repeat?"повтор":"экзамен"});
+  return out;}
+/* Called after every save of progress (commit) and at start: queue what the sheet has not seen yet. */
+function syncQueue(){if(!P.length)return;let n=0;
+  for(const row of rowsFromState()){if(sync.sent[row.u])continue;sync.sent[row.u]=1;sync.q.push(row);n++;}
+  if(n)syncSave();syncFlush();}
+async function syncFlush(){
+  if(!CAN_SEND||syncBusy||!sync.q.length)return;syncBusy=true;let again=false;
+  try{const batch=sync.q.slice(0,200);
+    const res=await fetch(SYNC_URL,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({a:"add",rows:batch})});
+    const j=await res.json();if(!j||!j.ok)throw new Error(j&&j.err||"ответ таблицы не распознан");
+    const got=new Set(j.got||[]);const before=sync.q.length;sync.q=sync.q.filter(x=>!got.has(x.u));
+    sync.last=Date.now();sync.err="";again=sync.q.length>0&&sync.q.length<before;}
+  catch(e){sync.err=navigator.onLine===false?"нет интернета":String(e&&e.message||e).slice(0,120);}
+  finally{syncBusy=false;syncSave();}
+  if(again)syncFlush();}
+function b64uEnc(s){const b=te.encode(s);let x="";for(let i=0;i<b.length;i++)x+=String.fromCharCode(b[i]);return btoa(x).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");}
+function b64uDec(s){return td.decode(b64d(s.replace(/-/g,"+").replace(/_/g,"/")));}
+function transferLink(){return PUBLIC_URL+"#import="+b64uEnc(JSON.stringify({v:1,rows:rowsFromState()}));}
+/* Receiving side: a transfer link opened on github.io queues the rows it carries and sends them. */
+(function importFromHash(){
+  if(!/^#import=/.test(location.hash))return;let n=0,bad=false;
+  try{const data=JSON.parse(b64uDec(location.hash.slice(8)));
+    for(const row of (data&&Array.isArray(data.rows)?data.rows:[])){if(!row||typeof row.u!=="string"||row.u.length>120||sync.sent[row.u])continue;
+      sync.sent[row.u]=1;sync.q.push(row);n++;}
+    sync.imported=(sync.imported||0)+n;syncSave();}catch(e){bad=true;}
+  try{history.replaceState(null,"",location.pathname+location.search);}catch(e){location.hash="";}
+  const note=el("div",{class:"sync-toast",role:"status"});
+  note.textContent=bad?"Ссылка переноса повреждена. Откройте её ещё раз из раздела «Родителю» на claude.ai.":
+    n?"Принято записей для таблицы: "+n+". Отправляю…":"Эти ответы уже были перенесены в таблицу раньше.";
+  document.body.append(note);
+  if(n)syncFlush().then(()=>{note.textContent=sync.q.length?"Не всё отправилось ("+(sync.err||"ошибка")+"). Сайт повторит сам, когда появится интернет.":"Готово: перенесено в таблицу записей: "+n+".";});
+  setTimeout(()=>note.remove(),12000);})();
+window.addEventListener("online",()=>syncFlush());
+setInterval(()=>{if(sync.q.length)syncFlush();},60000);
+syncFlush();
+/* On claude.ai a short note tells Artem where answers reach the shared table. */
+if(SITE==="claude.ai"){const v=document.getElementById("view-train");if(v){const n=el("p",{class:"note sync-hint"});
+  n.innerHTML='Ответы, данные здесь, остаются только в этом браузере. Чтобы они попадали в общую таблицу, занимайся по адресу <a href="'+PUBLIC_URL+'" target="_blank" rel="noopener">news-chinatech.github.io/seamo</a>.';v.prepend(n);}}
+
+async function sheetToken(code){return hexOf(await crypto.subtle.digest("SHA-256",te.encode("seamo-sheet-v1|"+code)));}
+/* Parent panel card: status of this device and the table of answers from all devices. */
+function sheetCard(){
+  const c=el("div",{class:"card"},"<h2>Общая таблица: ответы со всех устройств</h2>");
+  const st=el("p",{class:"note"});c.append(st);
+  if(!CAN_SEND){
+    st.textContent=SITE==="claude.ai"?"Страница на claude.ai не может сама отправлять данные на другие сайты. Нажмите кнопку: откроется общий адрес тренажёра и перенесёт в таблицу все ответы с этого устройства. Повторный перенос ничего не задвоит.":"Отправка в таблицу на этой копии тренажёра не настроена.";
+    if(SITE==="claude.ai"){const a=el("a",{class:"btn primary",href:transferLink(),target:"_blank",rel:"noopener"},"Перенести ответы в таблицу");const ar=el("div",{class:"answer"});ar.append(a);c.append(ar);
+      c.append(el("p",{class:"note"},"Смотреть общую таблицу: откройте <a href=\""+PUBLIC_URL+"\" target=\"_blank\" rel=\"noopener\">news-chinatech.github.io/seamo</a>, раздел «Родителю»."));}
+    return c;}
+  const upd=()=>{st.textContent=sync.q.length?"С этого устройства ждут отправки: "+sync.q.length+(sync.err?" (последняя попытка: "+sync.err+")":"")+". Сайт повторяет сам раз в минуту.":
+    "Все ответы с этого устройства уже в таблице"+(sync.last?" (последняя отправка "+fmtDate(sync.last)+").":".");};upd();
+  const row=el("div",{class:"answer"});const b=el("button",{class:"btn primary",type:"button"},"Показать ответы со всех устройств");const fb=el("span",{class:"fb"});
+  const resend=el("button",{class:"btn ghost",type:"button"},"Отправить сейчас");resend.addEventListener("click",async()=>{resend.disabled=true;syncQueue();await syncFlush();resend.disabled=false;upd();});
+  row.append(b,resend,fb);c.append(row);const out=el("div");c.append(out);
+  b.addEventListener("click",async()=>{if(!parentCode){fb.className="fb bad";fb.textContent="Закройте раздел и войдите кодом заново.";return;}
+    b.disabled=true;fb.className="fb";fb.textContent="Загружаю…";
+    try{await syncFlush();upd();
+      const res=await fetch(SYNC_URL,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({a:"list",k:await sheetToken(parentCode)})});
+      const j=await res.json();
+      if(!j.ok){fb.className="fb bad";fb.textContent=j.err==="code"?"Таблица не приняла код. Она открывается родительским кодом, заданным при выпуске тренажёра.":"Ошибка таблицы: "+j.err;return;}
+      fb.textContent="";renderSheet(out,j);}
+    catch(e){fb.className="fb bad";fb.textContent=navigator.onLine===false?"Нет интернета.":"Не удалось связаться с таблицей.";}
+    finally{b.disabled=false;}});
+  return c;}
+function renderSheet(out,j){
+  const rows=(j.rows||[]).filter(r=>r&&r.t).sort((a,b)=>b.t-a.t);
+  /* first answer to each problem, over all devices, counts as "the" attempt */
+  const first={};rows.filter(r=>r.k==="ответ").forEach(r=>{if(!first[r.id]||r.t<first[r.id].t)first[r.id]=r;});
+  rows.filter(r=>r.k==="засчитано родителем").forEach(r=>{if(first[r.id])first[r.id].credited=true;});
+  const fid=Object.keys(first).filter(id=>BYID[id]);const okN=fid.filter(id=>first[id].res==="верно"||first[id].credited).length;
+  const devs=[...new Set(rows.map(r=>r.dev))];
+  out.innerHTML="<p class=\"note\">По всем устройствам ("+devs.length+"): решено задач "+fid.length+" из "+P.length+", верно с первой попытки "+okN+(fid.length?" ("+Math.round(okN*100/fid.length)+"%)":"")+(j.url?". <a href=\""+esc(j.url)+"\" target=\"_blank\" rel=\"noopener\">Открыть Google-таблицу</a> (только в вашем аккаунте Google).":".")+"</p>";
+  const wrap=el("div",{class:"tbl-wrap"});const tb=el("table");
+  tb.innerHTML="<thead><tr><th>Когда</th><th>Устройство</th><th>Задача</th><th>Его ответ</th><th>Верный</th><th>Итог</th></tr></thead>";const body=el("tbody");
+  rows.slice(0,400).forEach(r=>{const tr=el("tr");const p=BYID[r.id];
+    const task=r.k==="пробный экзамен"?"Пробный экзамен"+(r.via==="повтор"?" (повтор)":""):p?esc(p.topic)+"<br><span class=\"note\">"+esc(p.src)+"</span>":esc(r.id);
+    const res=r.k==="пробный экзамен"?esc(r.pts)+" / 100":r.k==="засчитано родителем"?"засчитано вами":(esc(r.res||"пусто")+(r.pts!==""&&r.pts!=null?" ("+(r.pts>0?"+":"")+esc(r.pts)+")":""));
+    const cls=r.res==="верно"||r.k==="засчитано родителем"?"ok-t":r.res==="неверно"?"bad-t":"";
+    tr.innerHTML="<td>"+fmtDate(r.t)+(r.via==="экзамен"&&r.k==="ответ"?"<br><span class=\"note\">на экзамене</span>":"")+"</td><td>"+esc(r.dev)+(r.site&&r.site!=="github.io"?"<br><span class=\"note\">"+esc(r.site)+"</span>":"")+"</td><td>"+task+"</td><td class=\"num-c "+cls+"\">"+(r.v?esc(r.v):"—")+"</td><td class=\"num-c\""+(p&&r.k!=="пробный экзамен"?" data-rev=\""+esc(r.id)+"\"":"")+">"+(p&&r.k!=="пробный экзамен"?"…":"")+"</td><td class=\""+cls+"\">"+res+"</td>";
+    body.append(tr);});
+  if(!rows.length)body.innerHTML="<tr><td colspan=\"6\" class=\"note\">В таблице пока нет записей.</td></tr>";
+  tb.append(body);wrap.append(tb);out.append(wrap);
+  if(rows.length>400)out.append(el("p",{class:"note"},"Показаны последние 400 записей. Все записи есть в Google-таблице."));
+  body.querySelectorAll("[data-rev]").forEach(td=>rev(td.dataset.rev).then(x=>{td.textContent=x.a;}).catch(()=>{td.textContent="?";}));}
 
 /* ---------- Theory blocks: a short rule + worked example, shown inside the review after answering ---------- */
 const TH={
@@ -608,7 +726,7 @@ async function finishExam(timeout){
   for(const it of ex.items){const p=BYID[it.id];if(!p)continue;const v=(ex.draft[it.id]||"").trim();const r=await checkAns(p,v);
     if(r===null){blank++;}else if(r){score+=it.m;right++;}else{score-=1;wrong++;}
     given.push({p,m:it.m,g:{v,ok:!!r}});
-    if(!state.ans[p.id])state.ans[p.id]={v,ok:!!r,t:Date.now(),via:"exam"};}
+    if(!state.ans[p.id])state.ans[p.id]={v,ok:!!r,t:Date.now(),via:"exam",m:it.m};}
   const used=Math.min(EXAM_MIN,Math.round((Math.min(Date.now(),ex.end)-ex.start)/60000));
   state.hist.push({t:Date.now(),score,right,wrong,blank,used,repeat:!!ex.repeat});state.exam=null;await commit();finishing=false;$("#examSubmit").disabled=false;
   $("#examRun").hidden=true;$("#examList").innerHTML="";
@@ -629,7 +747,7 @@ function renderParent(){
   if(!parentOpen){
     const c=el("div",{class:"card"},"<h2>Раздел для родителя</h2><p class=\"note\">Введите код родителя.</p>");
     const row=el("div",{class:"answer"});const i1=el("input",{type:"password",inputmode:"numeric",autocomplete:"off","aria-label":"Код"});const b=el("button",{class:"btn primary",type:"button"},"Открыть");const fb=el("span",{class:"fb"});
-    const go=async()=>{fb.className="fb";fb.textContent="Проверяю…";b.disabled=true;const ok=(await parentHash(i1.value.trim()))===state.pin;b.disabled=false;if(ok){parentOpen=true;renderParent();}else{fb.className="fb bad";fb.textContent="Код неверный.";i1.value="";}};
+    const go=async()=>{fb.className="fb";fb.textContent="Проверяю…";b.disabled=true;const ok=(await parentHash(i1.value.trim()))===state.pin;b.disabled=false;if(ok){parentCode=i1.value.trim();parentOpen=true;renderParent();}else{fb.className="fb bad";fb.textContent="Код неверный.";i1.value="";}};
     b.addEventListener("click",go);i1.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();go();}});
     row.append(i1,b,fb);c.append(row);box.append(c);i1.focus();return;}
   if(state.tamper){const w=el("div",{class:"card"},"<p class=\"warn\">"+fmtDate(state.tamper)+" сайт заметил, что сохранённые ответы меняли в обход тренажёра (через настройки браузера). Ответы и результаты ниже могут быть неточными.</p>");
@@ -639,6 +757,7 @@ function renderParent(){
   const byD=[4,3,2,1].map(d=>{const all=P.filter(p=>p.d===d);const a=all.filter(p=>state.ans[p.id]);const k=a.filter(p=>state.ans[p.id].ok);return "<tr><td>"+"★".repeat(d)+" "+DIFF[d]+"</td><td class=\"num-c\">"+a.length+" из "+all.length+"</td><td class=\"num-c\">"+k.length+"</td></tr>";}).join("");
   const s=el("div",{class:"card"},"<h2>Успехи</h2><p class=\"note\">Отвечено "+ids.length+" из "+P.length+", верно "+ok+(ids.length?" ("+Math.round(ok*100/ids.length)+"%)":"")+".</p><div class=\"tbl-wrap\"><table><thead><tr><th>Сложность</th><th>Отвечено</th><th>Верно</th></tr></thead><tbody>"+byD+"</tbody></table></div>");
   box.append(s);
+  box.append(sheetCard());
   if(state.hist.length){box.append(el("div",{class:"card"},"<h2>Пробные экзамены</h2><div class=\"tbl-wrap\"><table><thead><tr><th>Когда</th><th>Баллы</th><th>Верно / неверно / пусто</th><th>Минут</th></tr></thead><tbody>"+
     state.hist.slice().reverse().map(h=>"<tr><td>"+fmtDate(h.t)+(h.repeat?" (повтор)":"")+"</td><td class=\"num-c\">"+h.score+"</td><td class=\"num-c\">"+h.right+" / "+h.wrong+" / "+h.blank+"</td><td class=\"num-c\">"+h.used+"</td></tr>").join("")+"</tbody></table></div>"));}
   /* answers table */
@@ -671,7 +790,7 @@ function renderParent(){
   const pc=el("button",{class:"btn ghost",type:"button"},"Сменить код");pc.addEventListener("click",()=>{const f=el("div",{class:"answer"});const ni=el("input",{type:"password",inputmode:"numeric",autocomplete:"new-password","aria-label":"Новый код родителя"});const ok=el("button",{class:"btn primary",type:"button"},"Сохранить новый код");const m=el("span",{class:"fb"});
     ok.addEventListener("click",async()=>{const v=ni.value.trim();if(!/^\d{4,8}$/.test(v)){m.className="fb bad";m.textContent="Нужно от 4 до 8 цифр.";return;}state.pin=await parentHash(v);await commit();m.className="fb ok";m.textContent="Код родителя изменён. Код входа на сайт остался прежним.";ni.value="";});
     f.append(ni,ok,m);d.append(f);pc.disabled=true;});
-  const lock=el("button",{class:"btn ghost",type:"button"},"Закрыть раздел");lock.addEventListener("click",()=>{parentOpen=false;renderParent();});
+  const lock=el("button",{class:"btn ghost",type:"button"},"Закрыть раздел");lock.addEventListener("click",()=>{parentOpen=false;parentCode="";renderParent();});
   row.append(rb,pc,lock,note);d.append(row);box.append(d);
 }
 
@@ -707,7 +826,7 @@ function show(which){["train","exam","info","parent"].forEach(k=>{$("#view-"+k).
   if(which==="train")renderTrain();
   if(which==="exam"){if(state.exam)runExam();else if($("#examResult").hidden){$("#examIntro").hidden=false;updExamIntro();}}
   if(which==="parent")renderParent();
-  if(which!=="parent")parentOpen=false;}
+  if(which!=="parent"){parentOpen=false;parentCode="";}}
 $("#tab-train").addEventListener("click",()=>show("train"));
 $("#tab-exam").addEventListener("click",()=>show("exam"));
 $("#tab-info").addEventListener("click",()=>show("info"));
@@ -717,7 +836,7 @@ $("#examStart").addEventListener("click",startExam);
 $("#examSubmit").addEventListener("click",askSubmit);
 (function(){const t=Date.UTC(2027,0,16,1,0);const d=Math.ceil((t-Date.now())/86400000);$("#daysLeft").textContent=d>0?String(d):"0";})();
 showStoreWarn();
-function start(){if(state.exam)show("exam");else renderTrain();}
+function start(){if(state.exam)show("exam");else renderTrain();syncQueue();}
 setupGate();
 })();
 </script>
